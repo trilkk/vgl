@@ -11,24 +11,24 @@ namespace vgl
 template<typename T> class unique_ptr
 {
 private:
-    /// Object reference.
-    T* m_ref = nullptr;
+    /// Object pointer.
+    T* m_ptr = nullptr;
 
 private:
     /// Deleted copy constructor.
     unique_ptr(const unique_ptr<T>&) = delete;
-    /// Deleted assignment.
+    /// Deleted copy operator.
     unique_ptr<T>& operator=(const unique_ptr<T>&) = delete;
 
 public:
     /// Default constructor.
-    constexpr explicit unique_ptr() noexcept = default;
+    constexpr unique_ptr() noexcept = default;
 
     /// Constructor.
     ///
     /// \param op Pointer to take control of.
     constexpr explicit unique_ptr(T* op) :
-        m_ref(op)
+        m_ptr(op)
     {
     }
 
@@ -38,7 +38,7 @@ public:
     ///
     /// \param op Source.
     constexpr unique_ptr(unique_ptr<T>&& op) noexcept :
-        m_ref(op.release())
+        m_ptr(op.release())
     {
     }
 
@@ -57,7 +57,7 @@ private:
     /// Internal destructor.
     void destruct()
     {
-        delete m_ref;
+        delete m_ptr;
     }
 
 public:
@@ -66,7 +66,7 @@ public:
     /// \return Referenced pointer.
     constexpr T* get() const noexcept
     {
-        return m_ref;
+        return m_ptr;
     }
 
     /// Release ownership, return released pointer.
@@ -74,8 +74,8 @@ public:
     /// Should not be called by user.
     constexpr T* release() noexcept
     {
-        T* ret = m_ref;
-        m_ref = nullptr;
+        T* ret = m_ptr;
+        m_ptr = nullptr;
         return ret;
     }
 
@@ -85,7 +85,7 @@ public:
     void reset(T* op = nullptr)
     {
         destruct();
-        m_ref = op;
+        m_ptr = op;
     }
 
 public:
@@ -94,7 +94,7 @@ public:
     /// \return Pointer.
     constexpr T* operator->() const noexcept
     {
-        return m_ref;
+        return m_ptr;
     }
 
     /// Dereference operator.
@@ -102,14 +102,14 @@ public:
     /// \return Dereferenced contents.
     constexpr T& operator*() noexcept
     {
-        return *m_ref;
+        return *m_ptr;
     }
     /// Dereference operator.
     ///
     /// \return Dereferenced contents.
     constexpr const T& operator*() const noexcept
     {
-        return *m_ref;
+        return *m_ptr;
     }
 
     /// Assignment operator.
@@ -143,8 +143,8 @@ public:
     /// \return This object.
     unique_ptr<T>& operator=(unique_ptr<T>&& op) noexcept
     {
-        reset(op.m_ref);
-        op.m_ref = NULL;
+        reset(op.m_ptr);
+        op.m_ptr = NULL;
         return *this;
     }
 
@@ -153,7 +153,7 @@ public:
     /// \return True if pointer is not empty.
     constexpr operator bool() const noexcept
     {
-        return (m_ref != NULL);
+        return (m_ptr != NULL);
     }
 };
 
