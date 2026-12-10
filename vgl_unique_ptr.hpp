@@ -14,12 +14,6 @@ private:
     /// Object pointer.
     T* m_ptr = nullptr;
 
-private:
-    /// Deleted copy constructor.
-    unique_ptr(const unique_ptr<T>&) = delete;
-    /// Deleted copy operator.
-    unique_ptr<T>& operator=(const unique_ptr<T>&) = delete;
-
 public:
     /// Default constructor.
     constexpr unique_ptr() noexcept = default;
@@ -29,6 +23,11 @@ public:
     /// \param op Pointer to take control of.
     constexpr explicit unique_ptr(T* op) :
         m_ptr(op)
+    {
+    }
+
+    /// Constructor from nullptr.
+    constexpr unique_ptr(const nullptr_t&) noexcept
     {
     }
 
@@ -42,16 +41,16 @@ public:
     {
     }
 
-    /// Constructor from nullptr.
-    constexpr unique_ptr(const nullptr_t&) noexcept
-    {
-    }
-
     /// Destructor.
     ~unique_ptr()
     {
         destruct();
     }
+
+    /// Deleted copy constructor.
+    unique_ptr(const unique_ptr<T>&) = delete;
+    /// Deleted copy operator.
+    unique_ptr<T>& operator=(const unique_ptr<T>&) = delete;
 
 private:
     /// Internal destructor.

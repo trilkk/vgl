@@ -132,7 +132,7 @@ protected:
     }
 
 protected:
-    /// Nontrivial destructi.
+    /// Nontrivial destruction.
     constexpr void destruct() noexcept
     {
         if(base_type::m_initialized)

@@ -56,7 +56,7 @@ public:
         m_size(op),
         m_capacity(op)
     {
-        if(!is_trivially_constructible<T>::value)
+        if constexpr(!is_trivially_constructible<T>::value)
         {
             for(unsigned ii = 0; ii < op; ++ii)
             {

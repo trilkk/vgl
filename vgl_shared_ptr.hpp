@@ -3,8 +3,7 @@
 
 #include <atomic>
 
-#include "vgl_cstddef.hpp"
-#include "vgl_realloc.hpp"
+#include "vgl_unique_ptr.hpp"
 
 namespace vgl
 {
@@ -15,6 +14,9 @@ namespace detail
 /// Container class for shared_ptr storage.
 ///
 /// Tracks the actual pointer among strong and weak reference counters.
+///
+/// Strong references combined own one weak reference, that will be ticked down when the last shared reference goes to
+/// zero. This means weak references decrementing the counter do not need to check the strong reference.
 template<typename T> class SharedPtrStorage
 {
 private:
@@ -22,21 +24,28 @@ private:
     T* m_ptr = nullptr;
 
     /// Number of strong references.
-    std::atomic<int> m_strong_count = 0;
+    ///
+    /// Always starts at 1, it is not possible to create the storage over nullptr.
+    std::atomic<unsigned> m_strong_count = 1;
 
     /// Number of weak references.
-    std::atomic<int> m_weak_count = 0;
+    ///
+    /// Always starts at 1, it is not possible to create the storage over nullptr.
+    std::atomic<unsigned> m_weak_count = 1;
 
 public:
     /// Constructor.
-    /// \param ptr Pointer contents.
-    constexpr explicit SharedPtrStorage(T* ptr) :
-        m_ptr(ptr),
-        m_strong_count(1)
+    ///
+    /// \param op Pointer contents.
+    constexpr explicit SharedPtrStorage(T* op) :
+        m_ptr(op)
     {
+        if(!op)
+        {
+            VGL_THROW_RUNTIME_ERROR("SharedPtrStorage(): valid pointer required");
+        }
     }
 
-private:
     /// Deleted copy constructor.
     SharedPtrStorage(const SharedPtrStorage&) = delete;
     /// Deleted move constructor.
@@ -54,12 +63,15 @@ public:
     /// \return True if the storage should be deleted, false otherwise.
     bool decrementStrong()
     {
-        const auto remaining = --m_strong_count;
-        if (!remaining)
+        auto remaining = m_strong_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining <= 0)
         {
             delete m_ptr;
+#if defined(VGL_USE_LD) && defined(DEBUG)
+            // Clearing the pointer does not matter since it should be impossible to reference afterwards.
             m_ptr = nullptr;
-            return (m_weak_count <= 0);
+#endif
+            return decrementWeak();
         }
     }
 
@@ -68,13 +80,10 @@ public:
     /// Only one thread may receive zero from the decrement, so the deletion is safe.
     ///
     /// \return True if the storage should be deleted, false otherwise.
-    void decrementWeak()
+    bool decrementWeak()
     {
-        const auto remaining = --m_weak_count;
-        if (!remaining)
-        {
-            return (m_strong_count <= 0);
-        }
+        auto remaining = m_weak_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        return (remaining <= 0);
     }
 
     /// Accessor.
@@ -96,7 +105,13 @@ public:
     /// Increment strong reference count.
     void incrementStrong()
     {
-        ++m_strong_count;
+        m_strong_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// Increment weak reference count.
+    void incrementWeak()
+    {
+        m_weak_count.fetch_add(1, std::memory_order_relaxed);
     }
 
     /// Attempt to increment the strong reference count.
@@ -112,7 +127,7 @@ public:
             {
                 return false;
             }
-            // Compare strong count to the value read.
+            // Perform atomic compare-and-exchange.
             auto attempt = m_strong_count.compare_exchange_weak(
                     strong_count,
                     strong_count + 1,
@@ -128,20 +143,19 @@ public:
             // Loop and try again.
         }
     }
-
-    /// Increment weak reference count.
-    void incrementWeak()
-    {
-        ++m_weak_count;
-    }
 };
 
 }
 
 /// Shared pointer.
+///
+/// Holds a local copy of the pointer to remove indirection.
 template<typename T> class shared_ptr
 {
 private:
+    /// Internal pointer.
+    T* m_ptr = nullptr;
+
     /// Pointer to storage.
     SharedPtrStorage* m_storage = nullptr;
 
@@ -151,9 +165,18 @@ public:
 
     /// Constructor.
     ///
-    /// \param ptr Pointer.
-    shared_ptr(T* ptr) :
-        m_storage(new SharedPtrStorage(ptr))
+    /// \param op Pointer.
+    shared_ptr(T* op) :
+        m_ptr(op)
+    {
+        if(op)
+        {
+            m_storage = new SharedPtrStorage(op);
+        }
+    }
+
+    /// Constructor from nullptr.
+    constexpr shared_ptr(const nullptr_t&) noexcept
     {
     }
 
@@ -161,9 +184,10 @@ public:
     ///
     /// Adapts existing storage as it stands, only for weak_ptr.
     ///
-    /// \param ptr Pointer.
-    shared_ptr(SharedPtrStorage& storage) :
-        m_storage(&storage)
+    /// \param op Pointer to storage. Must have been incremented.
+    constexpr shared_ptr(SharedPtrStorage& op) :
+        m_ptr(op.get()),
+        m_storage(&op)
     {
     }
 
@@ -171,6 +195,7 @@ public:
     ///
     /// \param op Source.
     shared_ptr(const shared_ptr& op) :
+        m_ptr(op.m_ptr),
         m_storage(op.m_storage)
     {
         if(m_storage)
@@ -182,7 +207,8 @@ public:
     /// Move constructor.
     ///
     /// \param op Source.
-    shared_ptr(shared_ptr&& op) :
+    constexpr shared_ptr(shared_ptr&& op) :
+        m_ptr(op.m_ptr)
         m_storage(op.m_storage)
     {
         op.m_storage = nullptr;
@@ -190,6 +216,24 @@ public:
 
     /// Destructor.
     ~shared_ptr()
+    {
+        destruct();
+    }
+
+private:
+    /// Access check.
+    void accessCheck()
+    {
+#if defined(VGL_USE_LD) && defined(DEBUG)
+        if(!m_ptr)
+        {
+            VGL_THROW_RUNTIME_ERROR("dereferencing empty shared_ptr");
+        }
+#endif
+    }
+
+    /// Internal destructor.
+    void destruct()
     {
         if(m_storage)
         {
@@ -203,10 +247,26 @@ public:
 public:
     /// Accessor.
     ///
+    /// \return Referenced pointer.
+    constexpr T* get() const
+    {
+        return m_ptr;
+    }
+
+    /// Accessor.
+    ///
     /// \return Referenced storage.
-    SharedPtrStorage* getStorage() const
+    constexpr SharedPtrStorage* getStorage() const
     {
         return m_storage;
+    }
+
+    /// Releases the shared pointer.
+    void reset()
+    {
+        destruct();
+        m_ptr = nullptr;
+        m_storage = nullptr;
     }
 
 public:
@@ -215,11 +275,8 @@ public:
     /// \return Pointer.
     constexpr T* operator->() const noexcept
     {
-        if(m_storage)
-        {
-            return m_storage->get();
-        }
-        return nullptr;
+        accessCheck();
+        return m_ptr;
     }
 
     /// Dereference operator.
@@ -227,34 +284,16 @@ public:
     /// \return Dereferenced contents.
     constexpr T& operator*() noexcept
     {
-#if defined(VGL_USE_LD) && defined(DEBUG)
-        if(!m_storage)
-        {
-            VGL_THROW_RUNTIME_ERROR("dereferencing empty shared_ptr");
-        }
-        if(!m_storage.get())
-        {
-            VGL_THROW_RUNTIME_ERROR("dereferencing expired shared_ptr");
-        }
-#endif
-        return *(m_storage.get());
+        accessCheck();
+        return *m_ptr;
     }
     /// Dereference operator.
     ///
     /// \return Dereferenced contents.
     constexpr const T& operator*() const noexcept
     {
-#if defined(VGL_USE_LD) && defined(DEBUG)
-        if(!m_storage)
-        {
-            VGL_THROW_RUNTIME_ERROR("dereferencing empty shared_ptr");
-        }
-        if(!m_storage.get())
-        {
-            VGL_THROW_RUNTIME_ERROR("dereferencing expired shared_ptr");
-        }
-#endif
-        return *(m_storage.get());
+        accessCheck();
+        return *m_ptr;
     }
 
     /// Copy operator.
@@ -262,6 +301,8 @@ public:
     /// \param op Source.
     shared_ptr& operator=(const shared_ptr& op)
     {
+        destruct();
+        m_ptr = op.m_ptr;
         m_storage = op.m_storage;
         if(m_storage)
         {
@@ -273,10 +314,30 @@ public:
     /// Move operator.
     ///
     /// \param op Source.
-    shared_ptr& operator=(shared_ptr&& op)
+    constexpr shared_ptr& operator=(shared_ptr&& op)
     {
+        destruct();
+        m_ptr = op.m_ptr;
         m_storage = op.m_storage;
         op.m_storage = nullptr;
+        return *this;
+    }
+
+    /// Nullptr assignment.
+    ///
+    /// \param op unique_ptr.
+    shared_ptr& operator=(unique_ptr<T>&& op)
+    {
+        destruct();
+        m_ptr = op.release();
+        m_storage = m_ptr ? new SharedPtrStorage(m_ptr) : nullptr;
+        return *this;
+    }
+
+    /// Nullptr assignment.
+    shared_ptr& operator=(const nullptr_t&)
+    {
+        reset();
         return *this;
     }
 };
@@ -294,9 +355,9 @@ public:
 
     /// Constructor.
     ///
-    /// \param ptr Shared pointer.
-    weak_ptr(const shared_ptr<T>& ptr) :
-        m_storage(ptr.getStorage())
+    /// \param op Shared pointer.
+    weak_ptr(const shared_ptr<T>& op) :
+        m_storage(op.getStorage())
     {
         if(m_storage)
         {
@@ -312,7 +373,7 @@ public:
     {
         if(m_storage)
         {
-            m_storage->incrementStrong();
+            m_storage->incrementWeak();
         }
     }
 
@@ -328,6 +389,13 @@ public:
     /// Destructor.
     ~weak_ptr()
     {
+        destruct();
+    }
+
+private:
+    /// Internal destructor.
+    void destruct()
+    {
         if(m_storage)
         {
             if(m_storage->decrementWeak())
@@ -338,18 +406,6 @@ public:
     }
 
 public:
-    /// Create a shared_ptr off this.
-    ///
-    /// \return Shared pointer, may or may not be valid.
-    shared_ptr<T> lock() const
-    {
-        if(m_storage.tryIncrementStrong())
-        {
-            return shared_ptr<T>(m_storage);
-        }
-        return shared_ptr<T>();
-    }
-
     /// Indicates if this is expired.
     ///
     /// \return True if expired, false otherwise.
@@ -362,12 +418,32 @@ public:
         return true;
     }
 
+    /// Create a shared_ptr off this.
+    ///
+    /// \return Shared pointer, may or may not be valid.
+    shared_ptr<T> lock() const
+    {
+        if(m_storage.tryIncrementStrong())
+        {
+            return shared_ptr<T>(m_storage);
+        }
+        return shared_ptr<T>();
+    }
+
+    /// Releases the weak pointer.
+    void reset()
+    {
+        destruct();
+        m_storage = nullptr;
+    }
+
 public:
     /// Copy operator.
     ///
     /// \param op Source.
     weak_ptr& operator=(const weak_ptr& op)
     {
+        destruct();
         m_storage = op.m_storage;
         if(m_storage)
         {
@@ -381,6 +457,7 @@ public:
     /// \param op Source.
     weak_ptr& operator=(weak_ptr&& op)
     {
+        destruct();
         m_storage = op.m_storage;
         op.m_storage = nullptr;
         return *this;
