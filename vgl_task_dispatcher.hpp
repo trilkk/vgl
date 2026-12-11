@@ -261,7 +261,7 @@ public:
     void fenceSignal(FenceData& op)
     {
         {
-            ScopedAcquire sa(m_mutex);
+            ScopedAcquire sa = op.lock();
             op.setActive(false);
         }
         op.signal();
@@ -270,10 +270,9 @@ public:
     /// Wait on a fence internal state.
     ///
     /// \param op Fence.
-    /// \return Stored return value from the fence.
-    void* fenceWait(Fence& op)
+    void fenceWait(detail::FenceBase& op)
     {
-        ScopedAcquire sa(m_mutex);
+        ScopedAcquire sa = op.lock();
 
         // Fence may have turned inactive before the wait point is reached.
         if(op)
@@ -305,10 +304,6 @@ public:
                 ++m_threads_active;
             }
         }
-
-        FenceData* data = op.releaseData();
-        m_fence_pool.emplace(data);
-        return data->getReturnValue();
     }
 
     /// Dispatch a task (any thread).
@@ -406,9 +401,9 @@ public:
     /// Wait on fence.
     ///
     /// \param op Fence data.
-    static void* fence_wait(Fence& op)
+    static void fence_wait(Fence& op)
     {
-        return g_instance.fenceWait(op);
+        g_instance.fenceWait(op);
     }
 
     /// Get a main loop task.
@@ -474,9 +469,9 @@ inline void internal_fence_data_signal(FenceData& op)
 /// Internal wait for fence data on the task dispatcher.
 ///
 /// \param op Fence data.
-inline void* internal_fence_wait(Fence& op)
+inline void internal_fence_wait(detail::FenceBase& op)
 {
-    return TaskDispatcher::fence_wait(op);
+    TaskDispatcher::fence_wait(op);
 }
 
 }

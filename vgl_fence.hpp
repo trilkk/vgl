@@ -25,28 +25,33 @@ namespace detail
 void* internal_fence_wait(Fence& op);
 /// \endcond
 
-/// Internal fence state.
-template<typename T> class FenceData
+/// Fence data base class.
+///
+/// Defines everything besides the return value.
+class FenceDataBase
 {
-private:
+protected:
     /// Condition variable for this fence.
     Cond m_cond;
 
-    /// Return value stored in the fence.
-    T m_return_value;
+    /// Mutex this fence.
+    Mutex m_mutex;
 
     /// Is the fence still active?
     bool m_active = true;
 
-private:
-    /// Deleted copy constructor.
-    FenceData(const FenceData&) = delete;
-    /// Deleted assignment.
-    FenceData& operator=(const FenceData&) = delete;
-
 public:
     /// Default constructor.
-    explicit FenceData() = default;
+    FenceDataBase() = default;
+
+    /// Deleted copy constructor.
+    FenceDataBase(const FenceDataBase&) = delete;
+    /// Deleted move constructor.
+    FenceDataBase(FenceDataBase&&) = delete;
+    /// Deleted assignment.
+    FenceDataBase& operator=(const FenceDataBase&) = delete;
+    /// Deleted assignment.
+    FenceDataBase& operator=(const FenceDataBase&) = delete;
 
 public:
 #if defined(VGL_USE_LD)
@@ -58,21 +63,6 @@ public:
         return m_cond.getCondImpl();
     }
 #endif
-
-    /// Accessor.
-    ///
-    /// \return Return value stored in the fence data.
-    constexpr void* getReturnValue() const noexcept
-    {
-        return m_return_value;
-    }
-    /// Setter.
-    ///
-    /// \param op Return value.
-    constexpr void setReturnValue(void* ret) noexcept
-    {
-        m_return_value = ret;
-    }
 
     /// Is the fence still active?
     ///
@@ -102,7 +92,55 @@ public:
     {
         m_cond.wait(op);
     }
+};
 
+/// Fence data base class with return value.
+template<typename T, bool> class FenceDataTyped : public FenceDataBase
+{
+protected:
+    /// Return value stored in the fence.
+    T m_return_value;
+
+public:
+    /// Accessor.
+    ///
+    /// \return Return value stored in the fence data.
+    constexpr T& getReturnValue() noexcept
+    {
+        return m_return_value;
+    }
+    /// Accessor.
+    ///
+    /// \return Return value stored in the fence data.
+    constexpr const T& getReturnValue() const noexcept
+    {
+        return m_return_value;
+    }
+
+    /// Setter.
+    ///
+    /// \param op Return value.
+    constexpr void setReturnValue(const T& op)
+    {
+        m_return_value = move(op);
+    }
+    /// Setter.
+    ///
+    /// \param op Return value.
+    constexpr void setReturnValue(T&& op)
+    {
+        m_return_value = move(op);
+    }
+};
+
+/// Fence data base class where std::is_void<T>()::value is true.
+template<typename T, true> class FenceDataTyped : public FenceDataBase
+{
+};
+
+/// Internal fence state.
+template<typename T> class FenceData : public FenceDataTyped<T, is_void<T>::value>
+{
 public:
 #if defined(VGL_USE_LD)
     /// Stream output operator.
@@ -117,40 +155,43 @@ public:
 #endif
 };
 
-/// Internal fence state unique pointer type.
-using FenceDataUptr = unique_ptr<FenceData>;
+/// Base class for fences using the fence data.
+///
+/// Must be non-typed to work with the task dispatcher.
+class FenceBase
+{
+private:
+    /// Deleted copy constructor.
+    FenceBase(const FenceBase&) = delete;
+    /// Deleted assignment.
+    FenceBase& operator=(const FenceBase&) = delete;
+};
 
 }
 
 /// Fence prevents execution from moving forward until someone has cleared it.
-class Fence
+template<typename T> class Fence : public detail::FenceBase
 {
 private:
     /// Internal fence state.
-    detail::FenceData* m_fence_data;
-
-private:
-    /// Deleted copy constructor.
-    Fence(const Fence&) = delete;
-    /// Deleted assignment.
-    Fence& operator=(const Fence&) = delete;
+    unique_ptr<detail::FenceData<T>> m_fence_data;
 
 public:
     /// Constructor.
     ///
     /// \param op Mutex.
-    constexpr explicit Fence(detail::FenceData* op) noexcept :
-        m_fence_data(op)
+    constexpr explicit Fence(detail::FenceData<T>&& op) noexcept :
+        m_fence_data(move(op))
     {
+        VGL_ASSERT(m_fence_data);
     }
 
     /// Move constructor.
     ///
     /// \param other Source object.
     constexpr Fence(Fence&& other) noexcept :
-        Fence(other.m_fence_data)
+        Fence(move(other.m_fence_data))
     {
-        other.m_fence_data = nullptr;
     }
 
     /// Destructor.
@@ -159,67 +200,49 @@ public:
         destruct();
     }
 
+private:
+    /// Internal destructor.
+    void destruct()
+    {
+        if(m_fence_data->isActive())
+        {
+            detail::internal_fence_wait(*this);
+        }
+        detail::FencePool<T>::emplace(move(m_fence_data));
+    }
+
 public:
     /// Wait until the fence has executed and get the return value.
     ///
     /// \return Return value from the function.
-    void* getReturnValue()
+    T& getReturnValue()
     {
 #if defined(VGL_USE_LD)
         if(!m_fence_data)
         {
-            VGL_THROW_RUNTIME_ERROR("fence data has already been cleared");
+            VGL_THROW_RUNTIME_ERROR("Fence::getReturnValue(): fence data has already been cleared");
         }
 #endif
-        void* ret = detail::internal_fence_wait(*this);
-        VGL_ASSERT(!m_fence_data);
-        return ret;
-    }
-
-    /// Release the fence data being held in this fence.
-    ///
-    /// \return Fence data pointer.
-    constexpr detail::FenceData* releaseData() noexcept
-    {
-        detail::FenceData* ret = m_fence_data;
-        m_fence_data = nullptr;
-        VGL_ASSERT(ret);
-        return ret;
+        detail::internal_fence_wait(*this);
+        return m_fence_data->getReturnValue();
     }
 
     /// Signal anyone waiting on the fence.
+    ///
+    /// To be called by the task dispatcher.
     void signal() const
     {
-        VGL_ASSERT(m_fence_data);
         m_fence_data->signal();
     }
 
     /// Wait on the fence.
     ///
+    /// To be called by the task dispatcher.
+    ///
     /// \param op Locked scope.
     void wait(ScopedAcquire& op) const
     {
-        VGL_ASSERT(m_fence_data);
         m_fence_data->wait(op);
-    }
-
-private:
-    /// Internal destructor.
-    void destruct()
-    {
-        if(m_fence_data)
-        {
-            void* ret = detail::internal_fence_wait(*this);
-#if defined(VGL_USE_LD) && defined(DEBUG)
-            if(ret)
-            {
-                std::cerr << "Fence::destruct(): unhandled return value '" << ret << "'" << std::endl;
-            }
-#else
-            (void)ret;
-#endif
-            VGL_ASSERT(!m_fence_data);
-        }
     }
 
 public:
@@ -230,8 +253,7 @@ public:
     Fence& operator=(Fence&& other)
     {
         destruct();
-        m_fence_data = other.m_fence_data;
-        other.m_fence_data = nullptr;
+        m_fence_data = move(other.m_fence_data);
         return *this;
     }
 
@@ -240,7 +262,6 @@ public:
     /// \return Flag indicating if the fence is still active.
     constexpr operator bool() const noexcept
     {
-        VGL_ASSERT(m_fence_data);
         return m_fence_data->isActive();
     }
 
