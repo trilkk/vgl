@@ -15,6 +15,7 @@ namespace vgl
 
 using std::is_trivially_constructible;
 using std::is_trivially_destructible;
+using std::is_void;
 
 #if defined(VGL_IS_CONSTANT_EVALUATED)
 using std::is_constant_evaluated;

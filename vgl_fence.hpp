@@ -26,14 +26,14 @@ void* internal_fence_wait(Fence& op);
 /// \endcond
 
 /// Internal fence state.
-class FenceData
+template<typename T> class FenceData
 {
 private:
     /// Condition variable for this fence.
     Cond m_cond;
 
-    /// Return value from an associated function.
-    void* m_return_value = nullptr;
+    /// Return value stored in the fence.
+    T m_return_value;
 
     /// Is the fence still active?
     bool m_active = true;

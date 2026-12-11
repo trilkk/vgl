@@ -10,93 +10,66 @@ namespace vgl
 namespace detail
 {
 
+/// Base class for task.
+///
+/// Only exists for virtual destruction and bointer type.
+class TaskBase
+{
+public:
+    /// Default constructor.
+    TaskBase() = default;
+
+    /// Virtual destructor.
+    virtual ~TaskBase()
+    {
+    }
+
+    /// Deleted copy constructor.
+    TaskBase(const TaskBase&) = delete;
+    /// Deleted move constructor.
+    TaskBase(TaskBase&&) = delete;
+    /// Deleted copy operator.
+    TaskBase& operator=(const TaskBase&) = delete;
+    /// Deleted copy operator.
+    TaskBase& operator=(TaskBase&&) = delete;
+
+public:
+    /// Run function.
+    virtual void operator()() = 0;
+};
+
+/// TaskBase unique pointer type.
+using TaskBaseUptr = unique_ptr<TaskBase>;
+
 /// \cond
 void internal_fence_data_signal(detail::FenceData&);
 /// \endcond
 
 }
 
-/// Task function prototype.
-using TaskFunc = void* (*)(void*);
-
 /// Task abstraction.
 ///
 /// Virtual base class.
-class Task
+template<typename T> class Task : public TaskBase
 {
 private:
     /// Pointer to internal fence state to release if set.
-    detail::FenceData* m_fence_data = nullptr;
+    detail::FenceData<T>* m_fence_data = nullptr;
 
-    /// Function pointer to be executed.
-    TaskFunc m_func = nullptr;
-
-    /// Parameter to the function pointer.
-    void* m_params = nullptr;
-
-private:
-    /// Deleted copy constructor.
-    Task(const Task&) = delete;
-    /// Deleted assignment.
-    Task& operator=(const Task&) = delete;
-
-public:
-    /// Default constructor.
-    constexpr explicit Task() = default;
-
-    /// Constructor.
-    ///
-    /// \param func Function for execution.
-    /// \param params Parameters to the function.
-    constexpr explicit Task(TaskFunc func, void* params) noexcept :
-        m_func(func),
-        m_params(params)
-    {
-    }
-
+protected:
     /// Constructor.
     ///
     /// \param fence Fence data.
     /// \param func Function for execution.
     /// \param params Parameters to the function.
-    constexpr explicit Task(detail::FenceData* fence, TaskFunc func, void* params) noexcept :
-        m_fence_data(fence),
-        m_func(func),
-        m_params(params)
+    constexpr explicit Task(detail::FenceData<T>* fence = nullptr) noexcept :
+        m_fence_data(fence)
     {
     }
 
     /// Destructor.
     ~Task()
     {
-        destruct();
-    }
-
-    /// Move constructor.
-    ///
-    /// \param other Source object.
-    constexpr Task(Task&& op) noexcept :
-        Task(op.m_fence_data, op.m_func, op.m_params)
-    {
-        op.m_fence_data = nullptr;
-    }
-
-public:
-    /// Gets the function task function.
-    ///
-    /// The function returned should not be executed, as potential fence data will not be updated.
-    ///
-    /// \return Task function.
-    TaskFunc getFunc() const
-    {
-        return m_func;
-    }
-
-private:
-    /// Internal destructor.
-    void destruct()
-    {
-        // Mutexes are recursive, so it's safe to lock just for signalling.
         if(m_fence_data)
         {
             detail::internal_fence_data_signal(*m_fence_data);
@@ -104,46 +77,40 @@ private:
     }
 
 public:
-    /// Execute function.
+    /// Virtual function.
     ///
-    /// \return Pointer to function that was executed.
-    TaskFunc operator()()
+    /// \return Run function return value (if any).
+    virtual T run() = 0;
+
+public:
+    /// TaskBase::runTask() implementation.
+    void operator()() override
     {
-        VGL_ASSERT(m_func);
-        void* ret = m_func(m_params);
-        if(m_fence_data)
+        if constexpr(is_void<T>::value)
         {
-            m_fence_data->setReturnValue(ret);
+            run();
+            if(m_fence_data)
+            {
+                detail::internal_fence_data_signal(*m_fence_data);
+                m_fence_data = nullptr;
+            }
         }
+        else
+        {
+            if(m_fence_data)
+            {
+                m_fence_data->setReturnValue(run());
+                m_fence_data = nullptr;
+            }
+            else
+            {
 #if defined(VGL_USE_LD) && defined(DEBUG)
-        else if(ret)
-        {
-            std::cerr << "Task::operator(): unhandled return value '" << ret << "'" << std::endl;
-        }
+                std::cerr << "Task::operator(): unhandled return value '" << run() << "'" << std::endl;
+#else
+                run();
 #endif
-        return m_func;
-    }
-
-    /// Move operator.
-    ///
-    /// \param other Source object.
-    /// \return This object.
-    Task& operator=(Task&& other)
-    {
-        destruct();
-        m_fence_data = other.m_fence_data;
-        m_func = other.m_func;
-        m_params = other.m_params;
-        other.m_fence_data = nullptr;
-        return *this;
-    }
-
-    /// Bool operator.
-    ///
-    /// \return Task validity flag.
-    operator bool()
-    {
-        return static_cast<bool>(m_func);
+            }
+        }
     }
 };
 
